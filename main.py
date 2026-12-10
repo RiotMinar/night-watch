@@ -455,12 +455,14 @@ async def call_llm(user_text, timeout):
                 gen["thinkingConfig"] = {"thinkingBudget": 0}
             r = await client.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                params={"key": key},
+                headers={"x-goog-api-key": key},
                 json={"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
                       "contents": [{"role": "user", "parts": [{"text": user_text}]}],
                       "generationConfig": gen})
-            r.raise_for_status()
-            text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            if r.status_code != 200:
+                raise RuntimeError(f"Gemini HTTP {r.status_code} model={model}: {r.text[:500]}")
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
         else:  # any OpenAI-compatible API (Groq, OpenRouter, OpenAI ...)
             base = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
             model = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
@@ -471,7 +473,8 @@ async def call_llm(user_text, timeout):
                       "response_format": {"type": "json_object"},
                       "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                                    {"role": "user", "content": user_text}]})
-            r.raise_for_status()
+            if r.status_code != 200:
+                raise RuntimeError(f"LLM HTTP {r.status_code} model={model}: {r.text[:500]}")
             text = r.json()["choices"][0]["message"]["content"]
     text = text.strip()
     if text.startswith("```"):
@@ -495,7 +498,9 @@ async def compile_ruleset(rs):
         user = "Compile these rules:\n" + json.dumps(
             [{"id": r["id"], "text": r["text"]} for r in todo], ensure_ascii=False)
         try:
+            t0 = loop.time()
             out = await call_llm(user, left)
+            print(f"LLM answered in {loop.time() - t0:.1f}s")
             by_id = {x.get("id"): x for x in out.get("rules", []) if isinstance(x, dict)}
             for r in todo:
                 if r["id"] in by_id:
