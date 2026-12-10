@@ -444,12 +444,12 @@ def clean_compiled(r):
     return {"when": when, "then": {"decision": dec, "reason": rea, "freeze": freeze}, "stop": stop}
 
 
-async def call_llm(user_text, timeout):
+async def call_llm(user_text, timeout, model=None):
     provider = os.environ.get("LLM_PROVIDER", "gemini")
     key = os.environ.get("LLM_API_KEY", "")
     async with httpx.AsyncClient(timeout=timeout) as client:
         if provider == "gemini":
-            model = os.environ.get("LLM_MODEL", "gemini-2.5-flash")
+            model = model or os.environ.get("LLM_MODEL", "gemini-2.5-flash")
             gen = {"temperature": 0, "responseMimeType": "application/json"}
             if "2.5" in model:
                 gen["thinkingConfig"] = {"thinkingBudget": 0}
@@ -465,7 +465,7 @@ async def call_llm(user_text, timeout):
             text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
         else:  # any OpenAI-compatible API (Groq, OpenRouter, OpenAI ...)
             base = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
-            model = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
+            model = model or os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
             r = await client.post(
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
@@ -483,35 +483,47 @@ async def call_llm(user_text, timeout):
     return json.loads(text)
 
 
+async def compile_one(rule, deadline):
+    """Translate one rule; retry and fall back to other models until the deadline."""
+    loop = asyncio.get_event_loop()
+    models = [m.strip() for m in (os.environ.get("LLM_MODEL", "gemini-2.5-flash") + "," +
+              os.environ.get("LLM_FALLBACK_MODELS", "")).split(",") if m.strip()]
+    i = 0
+    while loop.time() < deadline - 0.8:
+        model = models[i % len(models)]
+        i += 1
+        user = "Compile these rules:\n" + json.dumps(
+            [{"id": rule["id"], "text": rule["text"]}], ensure_ascii=False)
+        try:
+            t0 = loop.time()
+            out = await call_llm(user, deadline - loop.time() - 0.3, model)
+            print(f"LLM {model} answered in {loop.time() - t0:.1f}s")
+            items = [x for x in out.get("rules", []) if isinstance(x, dict)]
+            if not items and isinstance(out, dict) and "when" in out:
+                items = [out]
+            if items:
+                return clean_compiled(items[0])
+            print("LLM gave no rule:", str(out)[:300])
+        except Exception as ex:
+            print("LLM compile error:", repr(ex)[:600])
+            await asyncio.sleep(0.2)
+    return None
+
+
 async def compile_ruleset(rs):
     """Return list of compiled rules (enabled only, sorted), or raise."""
     rules = rs.get("rules") or []
     todo = [r for r in rules if r.get("enabled") and r.get("text") not in COMPILE_CACHE]
     loop = asyncio.get_event_loop()
-    deadline = loop.time() + 7.0
-    attempts = 0
-    while todo and attempts < 2:
-        attempts += 1
-        left = deadline - loop.time()
-        if left < 1.0:
-            break
-        user = "Compile these rules:\n" + json.dumps(
-            [{"id": r["id"], "text": r["text"]} for r in todo], ensure_ascii=False)
-        try:
-            t0 = loop.time()
-            out = await call_llm(user, left)
-            print(f"LLM answered in {loop.time() - t0:.1f}s")
-            by_id = {x.get("id"): x for x in out.get("rules", []) if isinstance(x, dict)}
-            for r in todo:
-                if r["id"] in by_id:
-                    try:
-                        COMPILE_CACHE[r["text"]] = clean_compiled(by_id[r["id"]])
-                    except ValueError:
-                        pass
-        except Exception as ex:  # network, quota, bad JSON
-            print("LLM compile error:", repr(ex))
-        todo = [r for r in todo if r["text"] not in COMPILE_CACHE]
+    deadline = loop.time() + 7.2
     if todo:
+        results = await asyncio.gather(*[compile_one(r, deadline) for r in todo])
+        for r, c in zip(todo, results):
+            if c is not None:
+                COMPILE_CACHE[r["text"]] = c
+    missing = [r["id"] for r in todo if r["text"] not in COMPILE_CACHE]
+    if missing:
+        print("compilation failed for", missing)
         raise RuntimeError("compilation failed")
     compiled = []
     for r in rules:
