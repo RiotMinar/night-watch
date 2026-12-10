@@ -444,37 +444,50 @@ def clean_compiled(r):
     return {"when": when, "then": {"decision": dec, "reason": rea, "freeze": freeze}, "stop": stop}
 
 
+NO_THINKING_LEVEL = set()  # models that rejected thinkingLevel
+
+
 async def call_llm(user_text, timeout, model=None):
-    provider = os.environ.get("LLM_PROVIDER", "gemini")
-    key = os.environ.get("LLM_API_KEY", "")
+    """model is 'gemini-...' or 'groq:<model>' / 'openai:<model>'."""
+    model = model or os.environ.get("LLM_MODEL", "gemini-2.5-flash")
     async with httpx.AsyncClient(timeout=timeout) as client:
-        if provider == "gemini":
-            model = model or os.environ.get("LLM_MODEL", "gemini-2.5-flash")
+        if ":" not in model:
+            key = os.environ.get("LLM_API_KEY", "")
             gen = {"temperature": 0, "responseMimeType": "application/json"}
             if "2.5" in model:
                 gen["thinkingConfig"] = {"thinkingBudget": 0}
-            r = await client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                headers={"x-goog-api-key": key},
-                json={"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                      "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-                      "generationConfig": gen})
+            elif model not in NO_THINKING_LEVEL:
+                gen["thinkingConfig"] = {"thinkingLevel": os.environ.get("LLM_THINKING", "minimal")}
+            body = {"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+                    "generationConfig": gen}
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            r = await client.post(url, headers={"x-goog-api-key": key}, json=body)
+            if r.status_code == 400 and "thinking" in r.text.lower() and "thinkingConfig" in gen:
+                NO_THINKING_LEVEL.add(model)
+                gen.pop("thinkingConfig")
+                r = await client.post(url, headers={"x-goog-api-key": key}, json=body)
             if r.status_code != 200:
-                raise RuntimeError(f"Gemini HTTP {r.status_code} model={model}: {r.text[:500]}")
+                raise RuntimeError(f"Gemini HTTP {r.status_code} model={model}: {r.text[:400]}")
             parts = r.json()["candidates"][0]["content"]["parts"]
             text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-        else:  # any OpenAI-compatible API (Groq, OpenRouter, OpenAI ...)
-            base = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
-            model = model or os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
+        else:
+            prov, name = model.split(":", 1)
+            if prov == "groq":
+                base = "https://api.groq.com/openai/v1"
+                key = os.environ.get("GROQ_API_KEY", "")
+            else:
+                base = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
+                key = os.environ.get("OPENAI_API_KEY", "")
             r = await client.post(
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
-                json={"model": model, "temperature": 0,
+                json={"model": name, "temperature": 0,
                       "response_format": {"type": "json_object"},
                       "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                                    {"role": "user", "content": user_text}]})
             if r.status_code != 200:
-                raise RuntimeError(f"LLM HTTP {r.status_code} model={model}: {r.text[:500]}")
+                raise RuntimeError(f"LLM HTTP {r.status_code} model={model}: {r.text[:400]}")
             text = r.json()["choices"][0]["message"]["content"]
     text = text.strip()
     if text.startswith("```"):
@@ -483,31 +496,50 @@ async def call_llm(user_text, timeout, model=None):
     return json.loads(text)
 
 
-async def compile_one(rule, deadline):
-    """Translate one rule; retry and fall back to other models until the deadline."""
-    loop = asyncio.get_event_loop()
+def model_list():
     models = [m.strip() for m in (os.environ.get("LLM_MODEL", "gemini-2.5-flash") + "," +
               os.environ.get("LLM_FALLBACK_MODELS", "")).split(",") if m.strip()]
-    i = 0
-    while loop.time() < deadline - 0.8:
-        model = models[i % len(models)]
-        i += 1
-        user = "Compile these rules:\n" + json.dumps(
-            [{"id": rule["id"], "text": rule["text"]}], ensure_ascii=False)
+    if os.environ.get("GROQ_API_KEY") and not any(m.startswith("groq:") for m in models):
+        models.append("groq:" + os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"))
+    return models
+
+
+async def try_model(rule, model, deadline):
+    loop = asyncio.get_event_loop()
+    user = "Compile these rules:\n" + json.dumps(
+        [{"id": rule["id"], "text": rule["text"]}], ensure_ascii=False)
+    while loop.time() < deadline - 0.5:
         try:
             t0 = loop.time()
-            out = await call_llm(user, deadline - loop.time() - 0.3, model)
+            out = await call_llm(user, deadline - loop.time() - 0.2, model)
             print(f"LLM {model} answered in {loop.time() - t0:.1f}s")
-            items = [x for x in out.get("rules", []) if isinstance(x, dict)]
+            items = [x for x in out.get("rules", []) if isinstance(x, dict)] if isinstance(out, dict) else []
             if not items and isinstance(out, dict) and "when" in out:
                 items = [out]
             if items:
                 return clean_compiled(items[0])
             print("LLM gave no rule:", str(out)[:300])
         except Exception as ex:
-            print("LLM compile error:", repr(ex)[:600])
-            await asyncio.sleep(0.2)
+            print(f"LLM compile error ({model}):", repr(ex)[:500])
+            await asyncio.sleep(0.3)
     return None
+
+
+async def compile_one(rule, deadline):
+    """Race every configured model; the first valid translation wins."""
+    tasks = [asyncio.create_task(try_model(rule, m, deadline)) for m in model_list()]
+    result = None
+    for fut in asyncio.as_completed(tasks):
+        try:
+            res = await fut
+        except Exception:
+            res = None
+        if res is not None:
+            result = res
+            break
+    for t in tasks:
+        t.cancel()
+    return result
 
 
 async def compile_ruleset(rs):
