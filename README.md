@@ -23,12 +23,12 @@ Environment variables:
 - `LLM_API_KEY`: Google AI Studio (Gemini) key
 - `LLM_MODEL`: main Gemini model, e.g. `gemini-3.5-flash`
 - `LLM_FALLBACK_MODELS`: optional comma-separated extra models raced in parallel
-- `GROQ_API_KEY`: optional; adds a Groq model (`GROQ_MODEL`, default `llama-3.3-70b-versatile`) to the race
+- `GROQ_API_KEY`: optional; adds a Groq model (`GROQ_MODEL`, default `openai/gpt-oss-120b`) to the race
 
 Every rule text is translated by all configured models at the same time; the first valid answer wins and is cached.
 
 ## AI models and tools used
-- Rule translation at runtime: Google Gemini API (Gemini Flash) and Groq (Llama 3.3 70B).
+- Rule translation at runtime: Google Gemini API (Gemini Flash) and Groq (GPT-OSS 120B).
 - Coding assistant: Claude (Anthropic) helped write and test the code.
 
 ## Credits

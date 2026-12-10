@@ -479,13 +479,14 @@ async def call_llm(user_text, timeout, model=None):
             else:
                 base = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
                 key = os.environ.get("OPENAI_API_KEY", "")
-            r = await client.post(
-                f"{base}/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json={"model": name, "temperature": 0,
-                      "response_format": {"type": "json_object"},
-                      "messages": [{"role": "system", "content": SYSTEM_PROMPT},
-                                   {"role": "user", "content": user_text}]})
+            req = {"model": name, "temperature": 0,
+                   "response_format": {"type": "json_object"},
+                   "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                                {"role": "user", "content": user_text}]}
+            if "gpt-oss" in name:
+                req["reasoning_effort"] = "low"
+            r = await client.post(f"{base}/chat/completions",
+                                  headers={"Authorization": f"Bearer {key}"}, json=req)
             if r.status_code != 200:
                 raise RuntimeError(f"LLM HTTP {r.status_code} model={model}: {r.text[:400]}")
             text = r.json()["choices"][0]["message"]["content"]
@@ -500,7 +501,7 @@ def model_list():
     models = [m.strip() for m in (os.environ.get("LLM_MODEL", "gemini-2.5-flash") + "," +
               os.environ.get("LLM_FALLBACK_MODELS", "")).split(",") if m.strip()]
     if os.environ.get("GROQ_API_KEY") and not any(m.startswith("groq:") for m in models):
-        models.append("groq:" + os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"))
+        models.append("groq:" + os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"))
     return models
 
 
@@ -520,8 +521,11 @@ async def try_model(rule, model, deadline):
                 return clean_compiled(items[0])
             print("LLM gave no rule:", str(out)[:300])
         except Exception as ex:
-            print(f"LLM compile error ({model}):", repr(ex)[:500])
-            await asyncio.sleep(0.3)
+            msg = repr(ex)
+            print(f"LLM compile error ({model}):", msg[:500])
+            if "HTTP 404" in msg or "HTTP 429" in msg or "HTTP 401" in msg or "HTTP 403" in msg:
+                return None  # retrying this model now cannot help
+            await asyncio.sleep(0.5)
     return None
 
 
